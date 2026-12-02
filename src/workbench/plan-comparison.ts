@@ -4,6 +4,8 @@ import { digest } from "../ledger/digest.js";
 import { tracePlan, verifyStats } from "../planning/audit.js";
 import { Plan } from "../planning/plan.js";
 import { runPlan } from "../planning/run.js";
+import { PackStore } from "../cpu/pack-store.js";
+import { PackExecution } from "../planning/packs.js";
 import { compare, Tolerance } from "./compare.js";
 
 function measures(plan: Plan, runtime: ReturnType<typeof runPlan>["stats"]) {
@@ -11,10 +13,18 @@ function measures(plan: Plan, runtime: ReturnType<typeof runPlan>["stats"]) {
     planId: plan.id,
     tensorBytes: runtime.requiredBytes,
     workspaceBytes: runtime.scratchBytes,
+    packBytes: runtime.packBytes,
     logicalPeakBytes: runtime.logicalPeakBytes,
     visits: runtime.visits,
     reusedWrites: runtime.reusedWrites,
     kernels: runtime.kernels,
+    pack: runtime.pack ? {
+      reused: runtime.pack.reused,
+      prepared: runtime.pack.prepared,
+      repacked: runtime.pack.repacked,
+      packVisits: runtime.pack.packVisits,
+      savedVisits: runtime.pack.savedVisits,
+    } : null,
   };
 }
 
@@ -38,15 +48,17 @@ function changes(baseline: Plan, candidate: Plan) {
   return differences;
 }
 
-export function comparePlansOnInput(bound: BoundGraph, baseline: Plan, candidate: Plan, tolerance: Tolerance) {
+export function comparePlansOnInput(bound: BoundGraph, baseline: Plan, candidate: Plan, tolerance: Tolerance,
+  packStore?: PackStore) {
   demand(baseline.id !== candidate.id, "PLAN_MISMATCH", "比较需要两个不同的计划登记");
   const baselineTrace = tracePlan(bound, baseline);
   const candidateTrace = tracePlan(bound, candidate);
-  const a = runPlan(bound, baseline);
-  const b = runPlan(bound, candidate);
+  const a = runPlan(bound, baseline, baseline.packs && packStore ? new PackExecution(packStore) : undefined);
+  const b = runPlan(bound, candidate, candidate.packs && packStore ? new PackExecution(packStore) : undefined);
   verifyStats(baselineTrace, a.stats);
   verifyStats(candidateTrace, b.stats);
   const differences = compare(b.outputs, a.outputs, tolerance);
+  const packEnabled = baseline.packs !== undefined || candidate.packs !== undefined;
   return {
     graphHash: baseline.graphHash,
     baseline: { ...measures(baseline, a.stats), outputsHash: digest(a.outputs) },
@@ -56,6 +68,15 @@ export function comparePlansOnInput(bound: BoundGraph, baseline: Plan, candidate
       workspaceBytes: b.stats.scratchBytes - a.stats.scratchBytes,
       visits: b.stats.visits - a.stats.visits,
     },
+    ...(packEnabled ? {
+      packDelta: {
+        packBytes: b.stats.packBytes - a.stats.packBytes,
+        savedPackVisits: (b.stats.pack?.savedVisits ?? 0) - (a.stats.pack?.savedVisits ?? 0),
+        preparedBlocks: (b.stats.pack?.prepared ?? 0) + (b.stats.pack?.repacked ?? 0)
+          - (a.stats.pack?.prepared ?? 0) - (a.stats.pack?.repacked ?? 0),
+        reusedBlocks: (b.stats.pack?.reused ?? 0) - (a.stats.pack?.reused ?? 0),
+      },
+    } : {}),
     changedSteps: changes(baseline, candidate),
     tolerance,
     matched: differences.every(result => result.failures === 0),

@@ -3,6 +3,8 @@ import { byteWidth, count, DType, TensorSpec } from "../graph/tensor.js";
 import { demand, fields, integer, option, WorkbenchError } from "../graph/wire.js";
 import { kernelCost, KernelCall, prepareKernel, KernelPolicy } from "../cpu/contract.js";
 import { digest } from "../ledger/digest.js";
+import { analyzePackPlan, PackPlanRecord, PackStepRecord } from "./packs.js";
+import { PackPolicy, PACK_POLICIES } from "../cpu/pack-store.js";
 
 export const ENGINE = "cpu-v1";
 export const MAX_BYTES = 256 * 2 ** 20;
@@ -14,6 +16,7 @@ export interface Configuration {
   budgetBytes: number;
   buffers: BufferPolicy;
   kernels: KernelPolicy;
+  packs: PackPolicy;
 }
 
 export interface Slot {
@@ -31,6 +34,7 @@ export interface Step {
   args: string[];
   release: string[];
   visits: number;
+  pack?: PackStepRecord;
 }
 
 export interface Plan {
@@ -52,14 +56,35 @@ export interface Plan {
   logicalPeakBytes: number;
   estimatedVisits: number;
   outputElements: number;
+  packBytes: number;
+  packs?: PackPlanRecord;
 }
 
 export function readConfiguration(value: unknown): Configuration {
-  const raw = fields(value, "config", [], ["budgetBytes", "buffers", "kernels"]);
+  const raw = fields(value, "config", [], [
+    "budgetBytes", "buffers", "kernels", "packs", "packReuse", "packCache",
+  ]);
+  let packs: PackPolicy = "off";
+  const rawPack = raw.packs ?? raw.packReuse ?? raw.packCache;
+  if (rawPack !== undefined) {
+    if (typeof rawPack === "boolean") {
+      packs = rawPack ? "auto" : "off";
+    } else {
+      const normalized = option(rawPack, "config.packs", [
+        ...PACK_POLICIES, "reuse", "on", "enabled", "none", "disabled", "strict", "commit",
+      ] as const);
+      packs = normalized === "required" || normalized === "strict" || normalized === "commit"
+        ? "required"
+        : normalized === "off" || normalized === "none" || normalized === "disabled"
+          ? "off"
+          : "auto"; // auto / reuse / on / enabled
+    }
+  }
   return {
     budgetBytes: integer(raw.budgetBytes ?? 32 * 2 ** 20, "budgetBytes", 0, MAX_BYTES),
     buffers: option(raw.buffers ?? "auto", "buffers", ["auto", "fresh", "reuse"]),
     kernels: option(raw.kernels ?? "auto", "kernels", ["auto", "scalar", "tiled", "packed"]),
+    packs,
   };
 }
 
@@ -192,10 +217,38 @@ export function planGraph(bound: BoundGraph, config: Configuration): Plan {
   }
   demand(prepared.estimatedVisits <= MAX_VISITS, "WORK_LIMIT",
     `图预计访问 ${prepared.estimatedVisits} 次，超过 ${MAX_VISITS}`);
-  if (selected.requiredBytes > config.budgetBytes) {
-    throw new WorkbenchError("BUDGET", `需要 ${selected.requiredBytes} 字节，预算为 ${config.budgetBytes}`, {
-      budgetBytes: config.budgetBytes, requiredBytes: selected.requiredBytes,
-      logicalPeakBytes: prepared.logicalPeakBytes, strategy: selected.strategy,
+
+  // 投影制品复用是纯内容/布局分析；是否已有制品由办理层对照制品库评估。
+  const packPlan = analyzePackPlan(bound, selected.steps, config.packs);
+  const steps: Step[] = selected.steps.map(step => {
+    const pack = packPlan?.steps.find(record => record.stepId === step.id);
+    if (!pack) return step;
+    // 制品路径不再使用逐列临时暂存：完整打包块计入 packBytes，访问量按
+    // “不同物理块各打包一次 + 矩阵乘计算”重新记账。
+    return { ...step, scratchBytes: 0, visits: pack.nominalVisits, pack };
+  });
+  const scratchBytes = steps.reduce((total, step) => Math.max(total, step.scratchBytes), 0);
+  const estimatedVisits = steps.reduce((total, step) => total + step.visits, 0);
+  const packBytes = packPlan?.packBytes ?? 0;
+  const requiredBytes = prepared.sourceBytes + selected.slotBytes + scratchBytes + packBytes;
+
+  // 与审计/运行一致的逻辑峰值：每步在用张量 + 该步暂存 + 该步去重制品。
+  let live = prepared.sourceBytes;
+  let logicalPeakBytes = live;
+  for (const step of steps) {
+    live += bytes(step.spec);
+    logicalPeakBytes = Math.max(logicalPeakBytes, live + step.scratchBytes + (step.pack?.uniqueBytes ?? 0));
+    for (const id of step.release) {
+      live -= bytes(bound.specs.get(id)!);
+    }
+  }
+
+  if (requiredBytes > config.budgetBytes) {
+    throw new WorkbenchError("BUDGET", `需要 ${requiredBytes} 字节，预算为 ${config.budgetBytes}`, {
+      budgetBytes: config.budgetBytes, requiredBytes,
+      logicalPeakBytes, strategy: selected.strategy,
+      sourceBytes: prepared.sourceBytes, slotBytes: selected.slotBytes,
+      scratchBytes, packBytes,
     });
   }
   const planBody: Omit<Plan, "id"> = {
@@ -204,8 +257,20 @@ export function planGraph(bound: BoundGraph, config: Configuration): Plan {
     inputSpecs: inputSpecs(bound),
     outputs: bound.graph.outputs,
     config,
-    ...prepared,
-    ...selected,
+    strategy: selected.strategy,
+    sources: prepared.sources,
+    steps,
+    slots: selected.slots,
+    pruned: prepared.pruned,
+    sourceBytes: prepared.sourceBytes,
+    slotBytes: selected.slotBytes,
+    scratchBytes,
+    requiredBytes,
+    logicalPeakBytes,
+    estimatedVisits,
+    outputElements: prepared.outputElements,
+    packBytes,
+    ...(packPlan ? { packs: packPlan } : {}),
   };
   return { id: digest(planBody), ...planBody };
 }

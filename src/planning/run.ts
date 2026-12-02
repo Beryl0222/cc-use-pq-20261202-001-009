@@ -1,9 +1,11 @@
 import { performance } from "node:perf_hooks";
 import { BoundGraph } from "../graph/bind.js";
-import { count, materialize, serialize, storage, Tensor, TensorLiteral } from "../graph/tensor.js";
-import { demand } from "../graph/wire.js";
+import { count, materialize, round, serialize, storage, Tensor, TensorLiteral } from "../graph/tensor.js";
+import { demand, WorkbenchError } from "../graph/wire.js";
 import { applyKernel } from "../cpu/kernels.js";
 import { Kernel } from "../cpu/contract.js";
+import { PackStore } from "../cpu/pack-store.js";
+import { PackExecution, PackRuntimeStats, PackStepStats } from "./packs.js";
 import { Plan } from "./plan.js";
 
 export interface StepStats {
@@ -15,6 +17,7 @@ export interface StepStats {
   visits: number;
   reused: boolean;
   durationMs: number;
+  pack?: PackStepStats;
 }
 
 export interface RuntimeStats {
@@ -22,6 +25,7 @@ export interface RuntimeStats {
   sourceBytes: number;
   slotBytes: number;
   scratchBytes: number;
+  packBytes: number;
   logicalPeakBytes: number;
   retainedBytes: number;
   reusedWrites: number;
@@ -29,6 +33,7 @@ export interface RuntimeStats {
   kernels: Partial<Record<Kernel, number>>;
   durationMs: number;
   steps: StepStats[];
+  pack?: PackRuntimeStats;
 }
 
 export interface Execution {
@@ -36,7 +41,7 @@ export interface Execution {
   stats: RuntimeStats;
 }
 
-export function runPlan(bound: BoundGraph, plan: Plan): Execution {
+export function runPlan(bound: BoundGraph, plan: Plan, packRuntime?: PackExecution): Execution {
   const started = performance.now();
   const values = new Map<string, Tensor>();
   for (const id of plan.sources) {
@@ -47,9 +52,8 @@ export function runPlan(bound: BoundGraph, plan: Plan): Execution {
   const slotBytes = arena.reduce((total, slot) => total + slot.byteLength, 0);
   const scratch = new ArrayBuffer(plan.scratchBytes);
   const scratchBytes = scratch.byteLength;
-  const requiredBytes = sourceBytes + slotBytes + scratchBytes;
-  demand(requiredBytes === plan.requiredBytes && requiredBytes <= plan.config.budgetBytes,
-    "PLAN", "实际张量容量与获准预算不一致");
+  const packExecution = packRuntime ?? (plan.packs ? new PackExecution(new PackStore()) : undefined);
+  const packStepStats: PackStepStats[] = [];
   const nodes = new Map(bound.nodes.map(node => [node.node.id, node]));
   const owners = new Map<number, string>();
   const slotsByValue = new Map<string, number>();
@@ -73,9 +77,36 @@ export function runPlan(bound: BoundGraph, plan: Plan): Execution {
     const data = target.subarray(0, count(step.spec.shape));
     demand(data.length === count(step.spec.shape), "PLAN", `${step.id} 的槽容量不足`);
     const start = performance.now();
-    const actualVisits = applyKernel(node, step.call, operands, data, scratch);
+    let actualVisits: number;
+    let stepPack: PackStepStats | undefined;
+    const packRecord = step.pack;
+    if (packRecord && packExecution) {
+      const matrixLayout = step.call.kind === "matmul-packed" ? step.call.layout : null;
+      demand(matrixLayout !== null, "PLAN", `步骤 ${step.id} 的内核不是打包矩阵乘`);
+      const result = packExecution.runStep({
+        record: packRecord,
+        left: operands[0]!,
+        right: operands[1]!,
+        layout: matrixLayout,
+        dtype: step.spec.dtype,
+        write: (index, value) => {
+          const rounded = round(value, step.spec.dtype);
+          if (!Number.isFinite(rounded)) {
+            throw new WorkbenchError("NUMERIC", `${step.id} 在位置 ${index} 产生超出 ${step.spec.dtype} 的数值`, {
+              node: step.id, index,
+            });
+          }
+          data[index] = rounded;
+        },
+      });
+      actualVisits = result.visits;
+      stepPack = result.stats;
+      packStepStats.push(stepPack);
+    } else {
+      actualVisits = applyKernel(node, step.call, operands, data, scratch);
+      demand(actualVisits === step.visits, "PLAN", `${step.id} 的内核访问次数超出计划`);
+    }
     const durationMs = performance.now() - start;
-    demand(actualVisits === step.visits, "PLAN", `${step.id} 的内核访问次数超出计划`);
     values.set(step.id, { ...step.spec, data });
     owners.set(step.slot, step.id);
     slotsByValue.set(step.id, step.slot);
@@ -86,10 +117,12 @@ export function runPlan(bound: BoundGraph, plan: Plan): Execution {
     kernels[kernel] = (kernels[kernel] ?? 0) + 1;
     visits += actualVisits;
     live += data.byteLength;
-    logicalPeakBytes = Math.max(logicalPeakBytes, live + step.scratchBytes);
+    const stepPackBytes = packRecord?.uniqueBytes ?? 0;
+    logicalPeakBytes = Math.max(logicalPeakBytes, live + step.scratchBytes + stepPackBytes);
     steps.push({
       id: step.id, kernel, slot: step.slot, occupiedBytes: live,
       scratchBytes: step.scratchBytes, visits: actualVisits, reused, durationMs,
+      ...(stepPack ? { pack: stepPack } : {}),
     });
     for (const expired of step.release) {
       const value = values.get(expired);
@@ -103,8 +136,20 @@ export function runPlan(bound: BoundGraph, plan: Plan): Execution {
       }
     }
   }
-  demand(logicalPeakBytes === plan.logicalPeakBytes && visits === plan.estimatedVisits,
-    "PLAN", "运行统计与计划的生存期或工作量不一致");
+
+  const pack = packExecution && plan.packs ? packExecution.summarize(packStepStats) : undefined;
+  // 运行期实际占用的唯一制品字节以执行器去重后的 key 集合为准。
+  const packBytes = pack?.packBytes ?? 0;
+  const requiredBytes = sourceBytes + slotBytes + scratchBytes + packBytes;
+  demand(requiredBytes === plan.requiredBytes && requiredBytes <= plan.config.budgetBytes,
+    "PLAN", "实际张量容量与获准预算不一致");
+  demand(logicalPeakBytes === plan.logicalPeakBytes, "PLAN", "运行的逻辑峰值与计划不一致");
+  if (pack) {
+    demand(visits + pack.savedVisits === plan.estimatedVisits,
+      "PLAN", "制品复用后的访问量与计划工作量无法对账");
+  } else {
+    demand(visits === plan.estimatedVisits, "PLAN", "运行统计与计划的工作量不一致");
+  }
   const outputs = Object.fromEntries(Object.entries(plan.outputs).map(([name, id]) => {
     const tensor = values.get(id);
     demand(tensor, "PLAN", `输出 ${name} 的值未保留`);
@@ -113,8 +158,10 @@ export function runPlan(bound: BoundGraph, plan: Plan): Execution {
   return {
     outputs,
     stats: {
-      requiredBytes, sourceBytes, slotBytes, scratchBytes, logicalPeakBytes, retainedBytes: live,
-      reusedWrites, visits, kernels, steps, durationMs: performance.now() - started,
+      requiredBytes, sourceBytes, slotBytes, scratchBytes, packBytes,
+      logicalPeakBytes, retainedBytes: live, reusedWrites, visits, kernels,
+      durationMs: performance.now() - started, steps,
+      ...(pack ? { pack } : {}),
     },
   };
 }

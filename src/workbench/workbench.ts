@@ -1,9 +1,11 @@
+import { join } from "node:path";
 import { validateGraph, bindGraph } from "../graph/bind.js";
 import { shapeContract } from "../graph/symbols.js";
 import { Graph, orderGraph } from "../graph/contract.js";
 import { readTensor, sameShape, count } from "../graph/tensor.js";
-import { demand, named } from "../graph/wire.js";
+import { demand, named, WorkbenchError } from "../graph/wire.js";
 import { executeReference } from "../cpu/reference.js";
+import { PackStore } from "../cpu/pack-store.js";
 import { digest, digestId } from "../ledger/digest.js";
 import { CalibrationEvidence, decodeEvidence, graphRef, InputRevision, readCalibration, readInputRevision, readRun,
   RunEvidence } from "../ledger/evidence.js";
@@ -12,6 +14,7 @@ import { activeValues, ENGINE, Plan, planGraph, readConfiguration } from "../pla
 import { readPlan } from "../planning/archive.js";
 import { tracePlan, verifyStats } from "../planning/audit.js";
 import { runPlan } from "../planning/run.js";
+import { assessPackReservation, PackExecution, PackReservation } from "../planning/packs.js";
 import { comparePlansOnInput } from "./plan-comparison.js";
 import { compare, readTolerance } from "./compare.js";
 
@@ -28,15 +31,22 @@ interface Candidate {
 const MAX_REFERENCE_VISITS = 2_000_000;
 const MAX_REFERENCE_ELEMENTS = 500_000;
 
+export interface WorkbenchOptions {
+  packResidentBytes?: number;
+}
+
 export class Workbench {
   private readonly ledger: Ledger;
+  readonly packStore: PackStore;
 
-  constructor(root: string) {
+  constructor(root: string, options: WorkbenchOptions = {}) {
     this.ledger = new Ledger(root);
+    this.packStore = new PackStore(join(root, "packs"), { residentLimitBytes: options.packResidentBytes });
   }
 
   checkStorage(): void {
     this.ledger.checkDirectories();
+    this.packStore.checkDirectories();
   }
 
   listVersions(id: string) {
@@ -87,26 +97,64 @@ export class Workbench {
     return { bound: bindGraph(graph, revision.feed), revision, inputId };
   }
 
-  private compile(input: unknown, configuration: unknown): Candidate {
+  private compile(input: unknown, configuration: unknown): Candidate & { bound: ReturnType<typeof bindGraph>; plan: Plan } {
     const { bound } = this.bind(input);
     const plan = planGraph(bound, readConfiguration(configuration));
     tracePlan(bound, plan);
     const { id, ...value } = plan;
-    return { id, value };
+    return { id, value, bound, plan };
   }
 
-  previewPlan(input: unknown, configuration: unknown = {}): Candidate {
-    return this.compile(input, configuration);
+  /** 对照制品库评估一笔已编译计划，并兑现 required 策略的登记期承诺。 */
+  private assess(plan: Plan): PackReservation {
+    const reservation = assessPackReservation(this.packStore, plan);
+    if (plan.config.packs === "required" && reservation.enabled && !reservation.ready) {
+      throw new WorkbenchError("PACK_MISSING",
+        `计划要求全部投影制品已就绪，但仍有 ${reservation.pendingKeys.length} 个制品缺失`, {
+          planId: plan.id, pendingKeys: reservation.pendingKeys.map(key => key.key),
+        });
+    }
+    return reservation;
   }
 
-  registerPlan(input: unknown, configuration: unknown = {}): Candidate {
-    const { id, value } = this.compile(input, configuration);
-    return { id, value: this.ledger.put("plans", id, value) };
+  previewPlan(input: unknown, configuration: unknown = {}): Candidate & { pack?: PackReservation } {
+    const compiled = this.compile(input, configuration);
+    const pack = compiled.plan.packs ? this.assess(compiled.plan) : undefined;
+    return { id: compiled.id, value: compiled.value, ...(pack ? { pack } : {}) };
+  }
+
+  registerPlan(input: unknown, configuration: unknown = {}): Candidate & { pack?: PackReservation } {
+    const compiled = this.compile(input, configuration);
+    const pack = compiled.plan.packs ? this.assess(compiled.plan) : undefined;
+    const value = this.ledger.put("plans", compiled.id, compiled.value);
+    return { id: compiled.id, value, ...(pack ? { pack } : {}) };
   }
 
   getPlan(id: unknown): Omit<Plan, "id"> {
     const raw = this.ledger.get("plans", digestId(id, "planId"));
     return decodeEvidence(raw, readPlan);
+  }
+
+  /** 开跑前的承诺/容量核对：返回哪些复用已可承诺、哪些仍需办理时准备。 */
+  reservePacks(input: unknown, planKey: unknown): PackReservation {
+    const { plan } = this.prepare(input, planKey);
+    const reservation = this.assess(plan);
+    if (!reservation.fits) {
+      throw new WorkbenchError("BUDGET",
+        `含常驻制品共需 ${reservation.requiredBytes} 字节，预算为 ${reservation.budgetBytes}`, {
+          budgetBytes: reservation.budgetBytes, requiredBytes: reservation.requiredBytes,
+          workspaceBytes: reservation.workspaceBytes, packBytes: reservation.packBytes,
+        });
+    }
+    return reservation;
+  }
+
+  listPacks() {
+    return {
+      root: this.packStore.root,
+      capacity: this.packStore.capacity(),
+      packs: this.packStore.catalog(),
+    };
   }
 
   private prepare(input: unknown, planKey: unknown) {
@@ -122,19 +170,38 @@ export class Workbench {
 
   explainPlan(input: unknown, planKey: unknown) {
     const { bound, plan } = this.prepare(input, planKey);
-    return { planId: plan.id, ...tracePlan(bound, plan) };
+    const trace = tracePlan(bound, plan);
+    const pack = plan.packs ? assessPackReservation(this.packStore, plan) : undefined;
+    return { planId: plan.id, ...trace, ...(pack ? { pack } : {}) };
   }
 
   comparePlans(input: unknown, baselineKey: unknown, candidateKey: unknown, tolerance: unknown = {}) {
     const { bound, plan: baseline, inputId } = this.prepare(input, baselineKey);
     const { plan: candidate } = this.prepare(inputId, candidateKey);
-    return { inputId, ...comparePlansOnInput(bound, baseline, candidate, readTolerance(tolerance)) };
+    return { inputId, ...comparePlansOnInput(bound, baseline, candidate, readTolerance(tolerance), this.packStore) };
   }
 
   run(input: unknown, planKey: unknown): { id: string; value: RunEvidence } {
     const { bound, revision, inputId, plan } = this.prepare(input, planKey);
     const trace = tracePlan(bound, plan);
-    const result = runPlan(bound, plan);
+    // 开跑前再核对一次额度与制品实况；容量在登记后变化也不会导致运行中超预算或读错数据。
+    if (plan.packs) {
+      const reservation = assessPackReservation(this.packStore, plan);
+      if (!reservation.fits) {
+        throw new WorkbenchError("BUDGET",
+          `含常驻制品共需 ${reservation.requiredBytes} 字节，预算为 ${reservation.budgetBytes}`, {
+            budgetBytes: reservation.budgetBytes, requiredBytes: reservation.requiredBytes,
+            workspaceBytes: reservation.workspaceBytes, packBytes: reservation.packBytes,
+          });
+      }
+      if (plan.config.packs === "required" && !reservation.ready) {
+        throw new WorkbenchError("PACK_MISSING", "计划要求的投影制品在办理时仍不齐全", {
+          pendingKeys: reservation.pendingKeys.map(key => key.key),
+        });
+      }
+    }
+    const packExecution = plan.packs ? new PackExecution(this.packStore) : undefined;
+    const result = runPlan(bound, plan, packExecution);
     verifyStats(trace, result.stats);
     return this.ledger.save("runs", {
       schemaVersion: 1, engine: ENGINE, graph: revision.graph, graphHash: revision.graphHash,
@@ -182,7 +249,7 @@ export class Workbench {
   replayRun(key: unknown) {
     const { run: old } = this.inspectRun(key);
     const { bound, plan } = this.prepare(old.inputId, old.planId);
-    const execution = runPlan(bound, plan);
+    const execution = runPlan(bound, plan, plan.packs ? new PackExecution(this.packStore) : undefined);
     const outputsHash = digest(execution.outputs);
     return { matched: outputsHash === old.outputsHash, outputsHash, execution };
   }
@@ -209,7 +276,7 @@ export class Workbench {
     const tolerance = readTolerance(rawTolerance);
     const { bound, revision, inputId, plan } = this.prepare(input, planKey);
     const reference = this.referenceOutputs(bound, plan);
-    const candidate = runPlan(bound, plan);
+    const candidate = runPlan(bound, plan, plan.packs ? new PackExecution(this.packStore) : undefined);
     const differences = compare(candidate.outputs, reference, tolerance);
     return this.ledger.save("calibrations", {
       schemaVersion: 1, engine: ENGINE, graphHash: revision.graphHash, inputId, planId: plan.id,

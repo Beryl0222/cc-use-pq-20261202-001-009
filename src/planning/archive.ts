@@ -1,8 +1,9 @@
 import { KernelCall } from "../cpu/contract.js";
 import { byteWidth, DTYPES, MAX_ELEMENTS, MAX_RANK, TensorSpec } from "../graph/tensor.js";
 import { array, demand, fields, identifier, integer, named, option } from "../graph/wire.js";
-import { digestId } from "../ledger/digest.js";
+import { digest, digestId } from "../ledger/digest.js";
 import { ENGINE, MAX_BYTES, MAX_EXPORTED_ELEMENTS, MAX_VISITS, Plan, readConfiguration, Slot, Step } from "./plan.js";
+import { readPackPlanRecord, readPackStepRecord } from "./packs.js";
 
 function names(value: unknown, path: string, maximum: number): string[] {
   return array(value, path, maximum).map((entry, i) => identifier(entry, `${path}[${i}]`));
@@ -78,25 +79,34 @@ function readSlot(value: unknown, index: number): Slot {
 
 function readStep(value: unknown, index: number): Step {
   const path = `steps[${index}]`;
-  const raw = fields(value, path, ["id", "call", "slot", "spec", "args", "release", "visits", "scratchBytes"]);
+  const raw = fields(value, path, ["id", "call", "slot", "spec", "args", "release", "visits", "scratchBytes"], ["pack"]);
   const args = names(raw.args, path + ".args", 2);
   const release = names(raw.release, path + ".release", 2);
   demand(args.length > 0 && release.every(entry => args.includes(entry)) && new Set(release).size === release.length,
     "CORRUPT", `${path} 的输入与释放列表不一致`);
-  return {
+  const step: Step = {
     id: identifier(raw.id, path + ".id"), call: readCall(raw.call, path + ".call"),
     slot: integer(raw.slot, path + ".slot", 0, 255),
     spec: tensorSpec(raw.spec, path + ".spec"), args, release,
     visits: integer(raw.visits, path + ".visits", 1, MAX_VISITS),
     scratchBytes: integer(raw.scratchBytes, path + ".scratchBytes", 0, MAX_BYTES),
   };
+  if (raw.pack !== undefined) {
+    step.pack = readPackStepRecord(raw.pack, path + ".pack");
+    demand(step.pack.stepId === step.id && step.call.kind === "matmul-packed",
+      "CORRUPT", `${path} 的制品投影与内核不符`);
+    demand(step.scratchBytes === 0 && step.visits === step.pack.nominalVisits,
+      "CORRUPT", `${path} 的制品记账与步骤工作量不符`);
+  }
+  return step;
 }
 
 export function readPlan(value: unknown): Omit<Plan, "id"> {
   const raw = fields(value, "plan", [
     "engine", "graphHash", "inputSpecs", "outputs", "config", "strategy", "sources", "steps", "slots", "pruned",
     "sourceBytes", "slotBytes", "scratchBytes", "requiredBytes", "logicalPeakBytes", "estimatedVisits", "outputElements",
-  ]);
+    "packBytes",
+  ], ["packs"]);
   demand(raw.engine === ENGINE, "INCOMPATIBLE", "计划记录的引擎格式不受支持");
   const steps = array(raw.steps, "steps", 256).map(readStep);
   const slots = array(raw.slots, "slots", 256).map(readSlot);
@@ -104,14 +114,26 @@ export function readPlan(value: unknown): Omit<Plan, "id"> {
   const sourceBytes = integer(raw.sourceBytes, "sourceBytes", 0, MAX_BYTES);
   const slotBytes = integer(raw.slotBytes, "slotBytes", 0, MAX_BYTES);
   const scratchBytes = integer(raw.scratchBytes, "scratchBytes", 0, MAX_BYTES);
+  const packBytes = integer(raw.packBytes ?? 0, "packBytes", 0, MAX_BYTES);
+  const packs = raw.packs === undefined ? undefined : readPackPlanRecord(raw.packs);
   const requiredBytes = integer(raw.requiredBytes, "requiredBytes", 1, MAX_BYTES);
   const logicalPeakBytes = integer(raw.logicalPeakBytes, "logicalPeakBytes", 1, requiredBytes);
   const estimatedVisits = integer(raw.estimatedVisits, "estimatedVisits", 0, MAX_VISITS);
-  demand(requiredBytes === sourceBytes + slotBytes + scratchBytes && requiredBytes <= config.budgetBytes
+  demand(requiredBytes === sourceBytes + slotBytes + scratchBytes + packBytes && requiredBytes <= config.budgetBytes
     && slotBytes === slots.reduce((total, slot) => total + slot.elements * byteWidth(slot.dtype), 0)
     && scratchBytes === steps.reduce((max, step) => Math.max(max, step.scratchBytes), 0)
     && estimatedVisits === steps.reduce((total, step) => total + step.visits, 0),
   "CORRUPT", "计划归档的资源合计不符");
+  if (packs !== undefined) {
+    demand(config.packs !== "off" && packBytes === packs.packBytes
+      && packs.steps.every(pack => {
+        const step = steps.find(candidate => candidate.id === pack.stepId);
+        return step?.pack !== undefined && digest(step.pack) === digest(pack);
+      }),
+      "CORRUPT", "计划归档的制品记录与配置或步骤不符");
+  } else {
+    demand(packBytes === 0 && config.packs === "off", "CORRUPT", "缺少制品记录却声明了制品额度");
+  }
   const strategy = option(raw.strategy, "strategy", ["fresh", "reuse"]);
   demand((config.buffers === "auto" || config.buffers === strategy)
     && (strategy !== "fresh" || steps.length === slots.length && new Set(steps.map(step => step.slot)).size === slots.length),
@@ -126,5 +148,7 @@ export function readPlan(value: unknown): Omit<Plan, "id"> {
     sources: names(raw.sources, "sources", 256), steps, slots, pruned: names(raw.pruned, "pruned", 256),
     sourceBytes, slotBytes, scratchBytes, requiredBytes, logicalPeakBytes, estimatedVisits,
     outputElements: integer(raw.outputElements, "outputElements", 1, MAX_EXPORTED_ELEMENTS),
+    packBytes,
+    ...(packs !== undefined ? { packs } : {}),
   };
 }

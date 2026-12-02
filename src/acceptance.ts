@@ -73,11 +73,63 @@ try {
   assert.deepEqual(historic.run.outputs, outputs);
   const replay = await call<ReturnType<Workbench["replayRun"]>>("replay-run", { runId: run.id });
   assert.equal(replay.matched, true);
+
+  // 投影预打包复用：两个连续投影共用同一常量右矩阵，第二笔运行应全部命中制品。
+  const packGraph: Graph = {
+    schemaVersion: 1, id: "subtitle-pack", version: "v1",
+    inputs: { features: { dtype: "f32", shape: [3, 16] } },
+    constants: {
+      weights: {
+        dtype: "f32", shape: [16, 16],
+        data: Array.from({ length: 256 }, (_, i) => ((i * 7 + 3) % 13) - 6),
+      },
+    },
+    nodes: [
+      { id: "project-a", op: "matmul", args: ["features", "weights"] },
+      { id: "project-b", op: "matmul", args: ["project-a", "weights"] },
+    ],
+    outputs: { first: "project-a", second: "project-b" },
+  };
+  await call("register-graph", { graph: packGraph });
+  const packRef = { id: packGraph.id, version: packGraph.version };
+  const packFeed = {
+    features: {
+      dtype: "f32" as const, shape: [3, 16] as number[],
+      data: Array.from({ length: 48 }, (_, i) => ((i * 3 + 1) % 9) - 4),
+    },
+  };
+  const packInput = await call<{ id: string }>("register-input", { graph: packRef, feed: packFeed });
+  const packPlan = await call<ReturnType<Workbench["registerPlan"]>>("register-plan", {
+    inputId: packInput.id, config: { kernels: "packed", buffers: "reuse", packs: "auto" },
+  });
+  assert.equal(packPlan.value.packs?.keys.length, 1);
+  assert.equal(packPlan.pack?.pendingKeys.length, 1);
+  const reserve = await call<ReturnType<Workbench["reservePacks"]>>("reserve-packs", {
+    inputId: packInput.id, planId: packPlan.id,
+  });
+  assert.equal(reserve.enabled, true);
+  const packRun1 = await call<ReturnType<Workbench["run"]>>("run", { inputId: packInput.id, planId: packPlan.id });
+  assert.equal(packRun1.value.stats.pack?.prepared, 1);
+  assert.equal(packRun1.value.stats.pack?.reused, 1);
+  const packRun2 = await call<ReturnType<Workbench["run"]>>("run", { inputId: packInput.id, planId: packPlan.id });
+  assert.equal(packRun2.value.stats.pack?.reused, 2);
+  assert.equal(packRun2.value.stats.pack?.prepared, 0);
+  assert.equal(packRun2.value.stats.pack?.savedVisits, 512);
+  const packAudit = await call<ReturnType<Workbench["auditRun"]>>("audit-run", { runId: packRun2.id });
+  assert.equal(packAudit.verified, true);
+  const packCatalog = await call<ReturnType<Workbench["listPacks"]>>("list-packs", {});
+  assert.equal(packCatalog.packs.length, 1);
+
   console.log(JSON.stringify({
     score: outputs.score.data, quality: outputs.quality.data,
     allocatedBytes: stats.requiredBytes, reusedWrites: stats.reusedWrites,
     budgetRefusal: refusal.error.code, shapeRefusal: shapeError.error.code,
     calibrated: calibration.value.passed, originalVersion: historic.graph.graph.version, replay: replay.matched,
+    packArtifacts: packCatalog.packs.length,
+    packFirstRunPrepared: packRun1.value.stats.pack?.prepared,
+    packSecondRunReused: packRun2.value.stats.pack?.reused,
+    packSavedVisits: packRun2.value.stats.pack?.savedVisits,
+    packAuditVerified: packAudit.verified,
   }));
 } finally {
   await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));

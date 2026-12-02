@@ -3,6 +3,7 @@ import { readTensor, TensorLiteral } from "../graph/tensor.js";
 import { Kernel } from "../cpu/contract.js";
 import { MAX_BYTES, MAX_VISITS } from "../planning/plan.js";
 import { Execution, RuntimeStats, StepStats } from "../planning/run.js";
+import { readPackRuntimeStats, readPackStepStats } from "../planning/packs.js";
 import { Difference, readTolerance, Tolerance } from "../workbench/compare.js";
 import { digest, digestId } from "./digest.js";
 
@@ -79,8 +80,8 @@ export function readInputRevision(value: unknown): InputRevision {
 
 function readStep(value: unknown, i: number): StepStats {
   const path = `stats.steps[${i}]`;
-  const raw = fields(value, path, ["id", "kernel", "slot", "occupiedBytes", "scratchBytes", "visits", "reused", "durationMs"]);
-  return {
+  const raw = fields(value, path, ["id", "kernel", "slot", "occupiedBytes", "scratchBytes", "visits", "reused", "durationMs"], ["pack"]);
+  const step: StepStats = {
     id: identifier(raw.id, path + ".id"),
     kernel: option(raw.kernel, path + ".kernel", KERNELS),
     slot: integer(raw.slot, path + ".slot", 0, 255),
@@ -90,20 +91,24 @@ function readStep(value: unknown, i: number): StepStats {
     reused: boolean(raw.reused, path + ".reused"),
     durationMs: nonnegative(raw.durationMs, path + ".durationMs"),
   };
+  if (raw.pack !== undefined) step.pack = readPackStepStats(raw.pack, path + ".pack");
+  return step;
 }
 
 function readStats(value: unknown): RuntimeStats {
   const raw = fields(value, "stats", [
     "requiredBytes", "sourceBytes", "slotBytes", "scratchBytes", "logicalPeakBytes", "retainedBytes",
     "reusedWrites", "visits", "kernels", "durationMs", "steps",
-  ]);
+  ], ["packBytes", "pack"]);
   const kernels = named(raw.kernels, "stats.kernels", (entry, path) => integer(entry, path, 1, 256));
   for (const key of Object.keys(kernels)) option(key, "stats.kernels", KERNELS);
+  const pack = raw.pack === undefined ? undefined : readPackRuntimeStats(raw.pack);
   return {
     requiredBytes: integer(raw.requiredBytes, "requiredBytes", 0, MAX_BYTES),
     sourceBytes: integer(raw.sourceBytes, "sourceBytes", 0, MAX_BYTES),
     slotBytes: integer(raw.slotBytes, "slotBytes", 0, MAX_BYTES),
     scratchBytes: integer(raw.scratchBytes, "scratchBytes", 0, MAX_BYTES),
+    packBytes: integer(raw.packBytes ?? 0, "packBytes", 0, MAX_BYTES),
     logicalPeakBytes: integer(raw.logicalPeakBytes, "logicalPeakBytes", 0, MAX_BYTES),
     retainedBytes: integer(raw.retainedBytes, "retainedBytes", 0, MAX_BYTES),
     reusedWrites: integer(raw.reusedWrites, "reusedWrites", 0, 256),
@@ -111,6 +116,7 @@ function readStats(value: unknown): RuntimeStats {
     durationMs: nonnegative(raw.durationMs, "durationMs"),
     steps: array(raw.steps, "stats.steps", 256).map(readStep),
     kernels,
+    ...(pack ? { pack } : {}),
   };
 }
 
